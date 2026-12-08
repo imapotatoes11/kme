@@ -68,6 +68,61 @@ final class RenderTests: XCTestCase {
 
     // MARK: - The wrapped-list-with-span regression
 
+    func testFencedSyntaxUsesLanguageAndKeepsMultilineState() {
+        let content = [
+            "editor", "```javascript", "/* open",
+            "still comment */ const name = \"value\"",
+            "```", "```json", "{\"count\": 42}", "```",
+            "```unknown", "const plain = 42", "```"
+        ].joined(separator: "\n")
+        for wrap in [true, false] {
+            let app = makeApp(content, cursorLine: 0, wordWrap: wrap)
+            let rows = app.renderContentLinesForTest(width: 70, height: 20)
+            let code = rows.first { Self.plain($0).contains("still comment") } ?? ""
+            XCTAssertTrue(code.contains(Theme.syntaxColor(.comment) + "still comment"))
+            XCTAssertTrue(code.contains(Theme.syntaxColor(.keyword) + "const"))
+            XCTAssertTrue(code.contains(Theme.syntaxColor(.string) + "\"value\""))
+            let json = rows.first { Self.plain($0).contains("\"count\"") } ?? ""
+            XCTAssertTrue(json.contains(Theme.syntaxColor(.property) + "\"count\""))
+            let plain = rows.first { Self.plain($0).contains("const plain") } ?? ""
+            XCTAssertTrue(plain.contains(Theme.codeBlock + "const plain"))
+        }
+    }
+
+    func testFencedTokenColorContinuesAcrossWrappedRows() {
+        let name = String(repeating: "x", count: 70)
+        let app = makeApp("editor\n```swift\nlet name = \"\(name)\"\n```", cursorLine: 0)
+        let rows = app.renderEditorLinesForTest(width: 24, height: 20)
+        let stringRows = rows.filter {
+            Self.plain($0).contains("xx") && $0.contains(Theme.syntaxColor(.string))
+        }
+        XCTAssertGreaterThan(stringRows.count, 1)
+        XCTAssertEqual(stringRows.map { Self.plain($0).filter { $0 == "x" }.count }.reduce(0, +), 70)
+        for row in stringRows {
+            XCTAssertLessThanOrEqual(row.displayWidth, 24)
+        }
+    }
+
+    func testPythonAndPython3FencesUsePythonSyntax() {
+        for language in ["python", "python3"] {
+            let content = [
+                "editor", "```\(language)", "def greet(name):",
+                "    \"\"\"Documentation",
+                "    # still documentation\"\"\"",
+                "    return f\"Hello, {name}\" # note",
+                "flag = True", "```"
+            ].joined(separator: "\n")
+            let app = makeApp(content, cursorLine: 0)
+            let rows = app.renderContentLinesForTest(width: 75, height: 20)
+            let output = rows.joined(separator: "\n")
+            XCTAssertTrue(output.contains(Theme.syntaxColor(.keyword) + "def"))
+            XCTAssertTrue(output.contains(Theme.syntaxColor(.string) + "    # still documentation"))
+            XCTAssertTrue(output.contains(Theme.syntaxColor(.string) + "f\"Hello, {name}\""))
+            XCTAssertTrue(output.contains(Theme.syntaxColor(.comment) + "# note"))
+            XCTAssertTrue(output.contains(Theme.syntaxColor(.constant) + "True"))
+        }
+    }
+
     func testWrappedBulletWithBoldKeepsAllText() {
         // A bullet whose **bold** run is followed by more text, long enough to
         // wrap several times at a narrow width. The whole thing must survive.

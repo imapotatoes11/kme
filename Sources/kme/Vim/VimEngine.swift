@@ -2407,6 +2407,14 @@ final class VimEngine {
         }
     }
 
+    func pasteCommandLineText(_ text: String) {
+        guard !text.isEmpty, var line = commandLine else { return }
+        line.awaitingRegister = false
+        line.text += text
+        commandLine = line
+        if line.kind != ":" && incSearch { previewSearch(line) }
+    }
+
     private func handleCommandLineKey(_ key: VimKey) {
         guard var line = commandLine else { mode = .normal; return }
         if line.awaitingRegister {

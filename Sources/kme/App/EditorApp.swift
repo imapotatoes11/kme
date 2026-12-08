@@ -8,7 +8,7 @@ import Glibc
 private enum SegmentRenderMode {
     case raw
     case collapsed([MarkdownSpan])
-    case codeBlock
+    case codeBlock([Token])
     case selection
     case heading(style: String, spans: [MarkdownSpan])
     case list(ListRender)
@@ -16,6 +16,12 @@ private enum SegmentRenderMode {
     case frontmatterDelimiter
     case frontmatterProp(key: String, value: String)
     case horizontalRule
+}
+
+private struct InlineLatexRow {
+    let text: String
+    let images: [LatexPreview.Image]
+    let padding: Int
 }
 
 private enum TodoState {
@@ -81,11 +87,12 @@ class EditorApp {
     private var widthProbingDisabled = false
     private var resizeWatch: AnyObject?
     private var arrowKeyParser = ArrowKeyParser()
-    /// A lone ESC byte held back briefly: escape sequences (arrows, Option+key,
-    /// paste markers) can be split across reads, and acting on the ESC alone
-    /// would misfire (e.g. jump to the previous tab) and leak the rest as text.
-    /// If more bytes arrive within the window they're re-joined with the ESC;
-    /// otherwise it fires as the plain Escape key.
+    private var terminalInput = TerminalInput()
+    private let latexPreview = LatexPreview()
+    // Populated only by a terminal frame that can display equation images.
+    private var latexVisibleRows: [Int: Range<Int>]?
+    private var latexImages: [LatexPreview.Image] = []
+    private var inlineLatexRows: [Int: [Int: InlineLatexRow]] = [:]
     private var pendingEscapeWork: DispatchWorkItem?
     /// How long a lone ESC waits for the rest of a sequence, vim-style.
     private static let escapeTimeout: TimeInterval = 0.05
@@ -264,15 +271,6 @@ class EditorApp {
         if vimAttachedState !== state {
             vimAttachedState = state
             engine.reset()
-        }
-        if let pasteContent = extractBracketedPaste(string) {
-            if engine.mode == .commandLine {
-                engine.handle(pasteContent.filter { !$0.isNewline }.map { VimKey.char($0) })
-            } else {
-                handlePaste(pasteContent)
-            }
-            render()
-            return
         }
         handleVimKeys(VimKey.parse(terminal: string), engine: engine)
         scheduleMappingTimeout(engine)
@@ -931,6 +929,7 @@ class EditorApp {
         inputLoop = PlatformTerminal.startInputLoop { [weak self] data in
             self?.handleInput(data)
         }
+        probeLatexGraphics()
 
         PlatformTerminal.ignoreSuspendSignals()
 
@@ -1136,38 +1135,35 @@ class EditorApp {
     }
 
     private func handleInput(_ data: Data) {
-        guard var string = String(data: data, encoding: .utf8) else { return }
+        pendingEscapeWork?.cancel()
+        pendingEscapeWork = nil
 
-        // Rejoin an ESC that arrived on its own with the bytes that follow it:
-        // together they form one escape sequence (arrow key, Option+key, …).
-        if pendingEscapeWork != nil {
-            pendingEscapeWork?.cancel()
-            pendingEscapeWork = nil
-            string = "\u{1B}" + string
+        for input in terminalInput.consume(data) {
+            switch input {
+            case .keys(let keys): processInput(keys)
+            case .paste(let text): processPaste(text)
+            case .graphicsReply(let reply):
+                if latexPreview.handleReply(reply) { render() }
+            }
         }
 
-        // A lone ESC is ambiguous: the Escape key, or the start of a sequence
-        // the terminal split across reads. Hold it briefly and decide then.
-        if string == "\u{1B}" {
+        if terminalInput.hasPendingKeys {
             let work = DispatchWorkItem { [weak self] in
-                guard let self, self.pendingEscapeWork != nil else { return }
+                guard let self else { return }
                 self.pendingEscapeWork = nil
-                self.processInput("\u{1B}")
+                let keys = self.terminalInput.flushPendingKeys()
+                if !keys.isEmpty { self.processInput(keys) }
             }
             pendingEscapeWork = work
             DispatchQueue.main.asyncAfter(
                 deadline: .now() + EditorApp.escapeTimeout, execute: work)
-            return
         }
-
-        processInput(string)
     }
 
-    private func processInput(_ string: String) {
+    private func prepareInput(isQuitKey: Bool, renderSplashDismissal: Bool = true) {
         // A pending quit (armed by quit() when there are unsaved changes) is
         // confirmed only by pressing a quit key again; any other key cancels it.
         if pendingQuit {
-            let isQuitKey = string == String(Key.ctrlD) || string == String(Key.ctrlQ)
             if !isQuitKey {
                 pendingQuit = false
                 toastText = nil
@@ -1179,8 +1175,12 @@ class EditorApp {
         if showSplash {
             showSplash = false
             stopSplashTimer()
-            render()
+            if renderSplashDismissal { render() }
         }
+    }
+
+    private func processInput(_ string: String) {
+        prepareInput(isQuitKey: string == String(Key.ctrlD) || string == String(Key.ctrlQ))
 
         // Mouse: wheel scrolls, click moves the cursor, click-drag selects,
         // double/triple click select word/line. All mouse reports are consumed
@@ -1196,15 +1196,6 @@ class EditorApp {
         cancelPendingLinkFollow()
 
         if let panel = commandPanel, panel.isVisible {
-            // Bracketed paste (e.g. an API key): feed the inner text to the
-            // panel, stripping newlines so a pasted \r doesn't submit.
-            if let pasteContent = extractBracketedPaste(string) {
-                for char in pasteContent where !char.isNewline {
-                    panel.handleKey(char)
-                }
-                render()
-                return
-            }
             if string == "\u{1B}[A" {
                 panel.moveSelection(-1)
                 render()
@@ -1251,10 +1242,6 @@ class EditorApp {
         if let modal = llmModal, modal.isVisible {
             if string == "\u{1B}[A" { modal.historyPrevious(); return }
             if string == "\u{1B}[B" { modal.historyNext(); return }
-            if let pasteContent = extractBracketedPaste(string) {
-                for char in pasteContent where !char.isNewline { modal.handleCharacter(char) }
-                return
-            }
             // ESC-prefixed multi-byte input is an Alt/Option combo, not the
             // Escape key — ignore it whole so it can't close the modal and
             // leak the trailing bytes into the prompt.
@@ -1277,12 +1264,6 @@ class EditorApp {
 
         if let engine = vim {
             handleVimInput(string, engine: engine)
-            return
-        }
-
-        if let pasteContent = extractBracketedPaste(string) {
-            handlePaste(pasteContent)
-            render()
             return
         }
 
@@ -1630,11 +1611,38 @@ class EditorApp {
     private func render() {
         applyTerminalBackground()
         let size = getTerminalSize()
-        let output = renderEditor(width: size.width, height: size.height)
+        latexImages.removeAll(keepingCapacity: true)
+        let output = renderEditor(width: size.width, height: size.height, includeLatex: true)
+        let graphics = latexPreview.frame(latexImages, cellPixels: latexImages.isEmpty ? (8, 16) : PlatformTerminal.cellPixelSize())
         // Wrap the frame in synchronized-update mode (?2026) so the terminal
         // shows it atomically — no flicker/tearing while repainting big frames.
-        print("\u{1B}[?2026h\u{1B}[H\(output)\u{1B}[0J\u{1B}[\(size.height);\(size.width)H\u{1B}[?2026l", terminator: "")
+        print("\u{1B}[?2026h\(graphics.beforeText)\u{1B}[H\(output)\u{1B}[0J"
+            + graphics.afterText + "\u{1B}[\(size.height);\(size.width)H\u{1B}[?2026l", terminator: "")
         fflush(stdout)
+    }
+
+    private func probeLatexGraphics() {
+#if os(macOS) || os(Linux)
+        guard configStore.current.latexPreview else {
+            latexPreview.didDisable()
+            return
+        }
+        guard inputLoop != nil, isatty(STDIN_FILENO) == 1, isatty(STDOUT_FILENO) == 1 else { return }
+        if let query = latexPreview.beginProbe() {
+            print(query, terminator: "")
+            fflush(stdout)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                guard let self, !self.latexPreview.graphicsAvailable, self.configStore.current.latexPreview else { return }
+                self.showToast("LaTeX: no Kitty graphics reply from this terminal")
+            }
+        }
+        let root = URL(fileURLWithPath: configStore.path).deletingLastPathComponent()
+            .appendingPathComponent("latex", isDirectory: true)
+        latexPreview.prepareRenderer(in: root, onStatus: { [weak self] status in
+            guard let self, self.configStore.current.latexPreview else { return }
+            self.showToast(status)
+        }, onReady: { [weak self] in self?.render() })
+#endif
     }
 
     /// Set the terminal background to the active theme's surface colour (OSC 11)
@@ -1702,7 +1710,8 @@ class EditorApp {
 
     // Test hook: feed raw input through the real entry point (ESC reassembly
     // included), so tests exercise the same path as terminal reads.
-    func handleInputForTest(_ s: String) { handleInput(Data(s.utf8)) }
+    func handleInputForTest(_ s: String) { handleInputForTest(Data(s.utf8)) }
+    func handleInputForTest(_ data: Data) { handleInput(data) }
     /// Test hook: deliver one already-assembled input chunk, skipping the lone
     /// ESC hold (so a bare "\u{1B}" acts as the Escape key immediately).
     func processInputForTest(_ s: String) { processInput(s) }
@@ -1836,7 +1845,7 @@ class EditorApp {
         return out + Theme.reset
     }
 
-    private func renderEditor(width: Int, height: Int) -> String {
+    private func renderEditor(width: Int, height: Int, includeLatex: Bool = false) -> String {
         // Top bar (filename + optional markdown title) + status + hint bars.
         var reservedLines = 3
 
@@ -1871,7 +1880,27 @@ class EditorApp {
 
         state.setViewportWidth(contentWidth)
         state.setSingleRowLines(collapsedTableLines())
+        var drawLatex = includeLatex && latexPreview.available && configStore.current.latexPreview
+            && state.viewMode == .normal && state.syntaxHighlighter == nil
+            && state.document.selectionRange == nil && state.focusMode == .off && !state.isReviewing
+            && !(commandPanel?.isVisible ?? false) && !modalVisible && !state.searchActive
+        inlineLatexRows = drawLatex ? makeInlineLatexRows(width: contentWidth, height: contentHeight) : [:]
+        state.inlineLatexPadding = inlineLatexRows.reduce(into: [:]) { result, entry in
+            let padded = Set(entry.value.filter { $0.value.padding > 0 }.keys)
+            if !padded.isEmpty { result[entry.key] = padded }
+        }
         state.adjustScroll(viewportHeight: contentHeight, viewportWidth: contentWidth)
+        if drawLatex && state.scrollX > 0 {
+            drawLatex = false
+            inlineLatexRows.removeAll()
+            state.inlineLatexPadding.removeAll()
+            state.adjustScroll(viewportHeight: contentHeight, viewportWidth: contentWidth)
+        }
+        latexVisibleRows = drawLatex ? [:] : nil
+        defer {
+            latexVisibleRows = nil
+            inlineLatexRows.removeAll()
+        }
 
         let margin = String(repeating: " ", count: state.leftMargin)
         var lines: [String] = []
@@ -1897,6 +1926,15 @@ class EditorApp {
             case .raw:
                 content = renderRawMode(width: contentWidth, height: contentHeight, gutterWidth: gutter)
             }
+        }
+
+        if drawLatex {
+            for i in latexImages.indices {
+                latexImages[i].row += lines.count
+                latexImages[i].column += sideW + sep
+            }
+            placeLatex(in: &content, width: contentWidth, gutter: gutter,
+                       top: lines.count, left: sideW + sep)
         }
 
         // Filler rows past the end of the document are simply blank.
@@ -1935,6 +1973,147 @@ class EditorApp {
         // terminals like Ghostty. Lines are LF-joined; ONLCR returns the cursor to
         // column 0, where \e[K clears the whole row ahead of the content.
         return lines.map { "\u{1B}[K" + $0 }.joined(separator: "\n")
+    }
+
+    private func makeInlineLatexRows(width: Int, height: Int) -> [Int: [Int: InlineLatexRow]] {
+        guard width > 0, height > 0 else { return [:] }
+        let doc = state.document
+        let pixels = PlatformTerminal.cellPixelSize()
+        var scanner = MarkdownLatexScanner()
+        var lines: [Int: [Int: InlineLatexRow]] = [:]
+        for (index, line) in doc.lines.enumerated() {
+            guard case .prose = scanner.consume(line, at: index), index != doc.cursorLine,
+                  !state.singleRowLines.contains(index) else { continue }
+            let math = MarkdownLatexInline.find(in: line)
+            if math.isEmpty { continue }
+            let segments = state.wordWrap ? wrapLine(line, width: width) : [(segment: line, startOffset: 0)]
+            for (segmentIndex, segment) in segments.enumerated() {
+                let end = segment.startOffset + segment.segment.count
+                let spans = math.filter { $0.range.lowerBound >= segment.startOffset && $0.range.upperBound <= end }
+                if !spans.isEmpty, let row = makeInlineLatexRow(
+                    segment.segment, spans: spans, offset: segment.startOffset, width: width, cellPixels: pixels,
+                    request: abs(index - doc.cursorLine) < 2 * height
+                ) {
+                    lines[index, default: [:]][segmentIndex] = row
+                }
+            }
+        }
+        return lines
+    }
+
+    private func makeInlineLatexRow(
+        _ segment: String, spans: [MarkdownLatexInline], offset: Int, width: Int,
+        cellPixels: (width: Double, height: Double), request: Bool
+    ) -> InlineLatexRow? {
+        let chars = Array(segment)
+        var masked = chars
+        for span in spans {
+            let range = (span.range.lowerBound - offset)..<(span.range.upperBound - offset)
+            masked.replaceSubrange(range, with: repeatElement(" " as Character, count: range.count))
+        }
+        let markdown = MarkdownLineParser.parse(String(masked))
+        var start = 0
+        var text = ""
+        var column = 0
+        var images: [LatexPreview.Image] = []
+
+        func append(_ range: Range<Int>) {
+            let styles = markdown.compactMap { span -> MarkdownSpan? in
+                let first = max(range.lowerBound, span.rawStart)
+                let end = min(range.upperBound, span.rawEnd)
+                guard first < end else { return nil }
+                let contentStart = min(end, max(first, span.contentStart))
+                let contentEnd = max(contentStart, min(end, span.contentEnd))
+                return MarkdownSpan(kind: span.kind,
+                                    rawStart: first - range.lowerBound, rawEnd: end - range.lowerBound,
+                                    contentStart: contentStart - range.lowerBound, contentEnd: contentEnd - range.lowerBound,
+                                    content: String(chars[contentStart..<contentEnd]), linkTarget: span.linkTarget)
+            }
+            let styled = renderLineCollapsed(line: String(chars[range]), spans: styles,
+                                            isCursorLine: false, cursorColumn: -1)
+            let expanded = expandTabs(styled, originColumn: column, tabStop: state.tabWidth)
+            text += expanded
+            column += expanded.displayWidth
+        }
+
+        for span in spans {
+            let from = span.range.lowerBound - offset
+            let to = span.range.upperBound - offset
+            append(start..<from)
+            let snippet = String(chars[from..<to])
+            let columns = expandTabs(snippet, originColumn: column, tabStop: state.tabWidth).displayWidth
+            let equation = LatexPreview.Equation(source: span.source, dark: Theme.mode == .dark, display: span.display)
+            if columns > 0, column + columns <= width,
+               let bitmap = latexPreview.bitmap(for: equation, request: request, onUpdate: { [weak self] in self?.render() }) {
+                images.append(LatexPreview.Image(equation: equation, bitmap: bitmap,
+                                                 row: 0, column: column, rows: 3, columns: columns,
+                                                 centerHorizontally: true))
+                text += String(repeating: " ", count: columns)
+                column += columns
+            } else {
+                append(from..<to)
+            }
+            start = to
+        }
+        guard !images.isEmpty else { return nil }
+        append(start..<chars.count)
+
+        let padding = images.contains { $0.displayHeight(cellPixels: cellPixels) > cellPixels.height } ? 1 : 0
+        for index in images.indices {
+            images[index].rows = 1 + 2 * padding
+            let height = images[index].displayHeight(cellPixels: cellPixels)
+            let center = (Double(images[index].rows) * cellPixels.height - height) / 2
+            let row = Int(max(0, center) / cellPixels.height)
+            images[index].row = row
+            images[index].yOffset = Int(max(0, center - Double(row) * cellPixels.height))
+            images[index].rows -= row
+        }
+        return InlineLatexRow(text: text, images: images, padding: padding)
+    }
+
+    private func appendInlineLatexRow(
+        _ inline: InlineLatexRow, fallback: String, to output: inout [String],
+        startRow: Int, height: Int, width: Int, gutter: String, gutterWidth: Int
+    ) {
+        let rowCount = 1 + 2 * inline.padding
+        let complete = startRow >= 0 && startRow + rowCount <= height
+        for index in 0..<rowCount where (0..<height).contains(startRow + index) {
+            let body = index == inline.padding ? gutter + (complete ? inline.text : fallback) : ""
+            output.append(padToWidth(body, width: gutterWidth + width))
+        }
+        if complete {
+            for var image in inline.images {
+                image.row += startRow + 1
+                image.column += gutterWidth + 1
+                latexImages.append(image)
+            }
+        }
+    }
+
+    private func placeLatex(in content: inout [String], width: Int, gutter: Int, top: Int, left: Int) {
+        guard width > 0, let visible = latexVisibleRows, let lastLine = visible.keys.max() else { return }
+        let doc = state.document
+        let blocks = MarkdownLatexBlock.find(in: doc.lines.prefix(lastLine + 1))
+        for block in blocks {
+            if latexImages.count >= 6 { break }
+            guard !block.lines.contains(doc.cursorLine),
+                  let first = visible[block.lines.lowerBound], let last = visible[block.lines.upperBound]
+            else { continue }
+            let rows = first.lowerBound..<last.upperBound
+            guard rows.upperBound <= content.count else { continue }
+            let equation = LatexPreview.Equation(source: block.source, dark: Theme.mode == .dark)
+            guard let bitmap = latexPreview.bitmap(for: equation, onUpdate: { [weak self] in self?.render() })
+            else { continue }
+            let sourceWidth = block.source.split(separator: "\n")
+                .map { expandedDisplayWidth(String($0), tabStop: state.tabWidth) }.max() ?? width
+            for row in rows {
+                content[row] = spliceVisible(base: content[row], insert: String(repeating: " ", count: width),
+                                             at: gutter, insertWidth: width, width: gutter + width)
+            }
+            latexImages.append(LatexPreview.Image(
+                equation: equation, bitmap: bitmap, row: top + rows.lowerBound + 1, column: left + gutter + 1,
+                rows: rows.count, columns: max(1, min(sourceWidth, width))))
+        }
     }
 
     private func overlayCommandPanel(into lines: inout [String], width: Int, height: Int) {
@@ -2157,15 +2336,23 @@ class EditorApp {
             return renderNormalModeWrapped(width: width, height: height, gutterWidth: gutterWidth)
         }
         
-        let startLine = state.scrollOffset
+        let first = state.unwrappedViewportStart(at: state.scrollOffset)
+        let startLine = min(first.line, doc.lines.count)
         let endLine = min(doc.lines.count, startLine + height)
+        var visualRow = first.firstRow - state.scrollOffset
         let tableMap = selection == nil ? tableRenderMap(width: width) : [:]
 
-        var inCodeBlock = isInsideCodeBlock(beforeLine: startLine, doc: doc)
+        var syntax = FencedSyntax()
+        for i in 0..<min(startLine, doc.lines.count) {
+            _ = syntax.tokens(for: doc.lines[i], at: i)
+        }
         let inFrontmatterAtStart = isInsideFrontmatter(lineIndex: startLine, doc: doc)
         var inFrontmatter = inFrontmatterAtStart
         
         for i in startLine..<endLine {
+            if output.count >= height { break }
+            let line = doc.lines[i]
+            let codeTokens = syntax.tokens(for: line, at: i)
             // Inline LLM-edit review: emit the diff block in place of the sector.
             if let pe = state.pendingEdit, i >= pe.startLine, i <= pe.endLine {
                 if i == pe.startLine {
@@ -2177,14 +2364,17 @@ class EditorApp {
                 continue
             }
 
-            let line = doc.lines[i]
-            let isCodeDelimiter = MarkdownLineParser.isCodeBlockDelimiter(line)
-            let isFmDelimiter = isFrontmatterDelimiter(line)
-            
-            if isCodeDelimiter && !inFrontmatter {
-                inCodeBlock = !inCodeBlock
+            if let inline = inlineLatexRows[i]?[0] {
+                appendInlineLatexRow(
+                    inline, fallback: expandRowTabs(line), to: &output, startRow: visualRow,
+                    height: height, width: width, gutter: renderGutter(lineNumber: i + 1, width: gutterWidth),
+                    gutterWidth: gutterWidth)
+                visualRow += 1 + 2 * inline.padding
+                continue
             }
-            
+
+            let isFmDelimiter = isFrontmatterDelimiter(line)
+
             if isFmDelimiter && (i == 0 || inFrontmatter) {
                 if i == 0 {
                     inFrontmatter = true
@@ -2215,8 +2405,10 @@ class EditorApp {
                 } else {
                     renderedLine = "\(Theme.textMuted)\(line)\(Theme.reset)"
                 }
-            } else if inCodeBlock || isCodeDelimiter {
-                renderedLine = renderCodeBlockLine(line: line, isCursorLine: isCursorLine, cursorColumn: doc.cursorColumn, width: width)
+            } else if let codeTokens {
+                renderedLine = renderCodeBlockSegment(
+                    segment: line, cursorColumn: isCursorLine ? doc.cursorColumn : -1,
+                    width: width, tokens: codeTokens, segmentStart: 0)
             } else {
                 if isHorizontalRule(line) {
                     if inHandle {
@@ -2262,7 +2454,9 @@ class EditorApp {
             renderedLine = applyFocus(renderedLine, rawText: line, baseColumn: 0, lineIndex: i)
             let gutter = renderGutter(lineNumber: i + 1, width: gutterWidth)
             let scrolled = applyHorizontalScroll(expandRowTabs(renderedLine), scrollX: state.scrollX, width: width)
+            latexVisibleRows?[i] = output.count..<(output.count + 1)
             output.append(padToWidth(gutter + scrolled, width: gutterWidth + width))
+            visualRow += 1
         }
 
         return output
@@ -2349,8 +2543,13 @@ class EditorApp {
         let lines = state.document.lines
         let n = lines.count
         var blocks: [TableBlock] = []
+        var fence = MarkdownFence()
         var i = 0
         while i < n {
+            guard case .prose = fence.consume(lines[i], at: i) else {
+                i += 1
+                continue
+            }
             if isTableRowLine(lines[i]) && !isTableSeparatorLine(lines[i]) &&
                i + 1 < n && isTableSeparatorLine(lines[i + 1]) {
                 var e = i + 2
@@ -2520,16 +2719,37 @@ class EditorApp {
         let tableMap = selection == nil ? tableRenderMap(width: width) : [:]
 
         var visualLine = 0
-        var inCodeBlock = false
-        
+        var syntax = FencedSyntax()
+
         for i in 0..<doc.lines.count {
+            if output.count >= height { break }
+            let rowStart = visualLine - state.scrollOffset
             let line = doc.lines[i]
-            let isCodeDelimiter = MarkdownLineParser.isCodeBlockDelimiter(line)
-            let isFmDelimiter = isFrontmatterDelimiter(line)
-            let inFrontmatter = isInsideFrontmatter(lineIndex: i, doc: doc)
-            
-            if isCodeDelimiter && !inFrontmatter && !isFmDelimiter {
-                inCodeBlock = !inCodeBlock
+            let codeTokens = syntax.tokens(for: line, at: i)
+
+            if let math = inlineLatexRows[i] {
+                for (segmentIndex, wrapped) in wrapLine(line, width: width).enumerated() {
+                    if output.count >= height { break }
+                    let gutter = segmentIndex == 0
+                        ? renderGutter(lineNumber: i + 1, width: gutterWidth)
+                        : String(repeating: " ", count: gutterWidth)
+                    let segment = wrapped.segment
+                    let start = visualLine - state.scrollOffset
+                    if let inline = math[segmentIndex] {
+                        appendInlineLatexRow(
+                            inline, fallback: expandRowTabs(segment), to: &output, startRow: start,
+                            height: height, width: width, gutter: gutter, gutterWidth: gutterWidth)
+                        visualLine += 1 + 2 * inline.padding
+                    } else {
+                        if start >= 0 {
+                            let text = renderLineCollapsed(line: segment, spans: MarkdownLineParser.parse(segment),
+                                                           isCursorLine: false, cursorColumn: -1)
+                            output.append(padToWidth(gutter + expandRowTabs(text), width: gutterWidth + width))
+                        }
+                        visualLine += 1
+                    }
+                }
+                continue
             }
 
             if let tableLine = tableMap[i] {
@@ -2538,12 +2758,13 @@ class EditorApp {
                     output.append(padToWidth(gutter + tableLine, width: gutterWidth + width))
                 }
                 visualLine += 1
+                if rowStart >= 0 { latexVisibleRows?[i] = rowStart..<(rowStart + 1) }
                 continue
             }
 
             let isCursorLine = i == doc.cursorLine
             let inHandle = isCursorLine && state.cursorInBlockHandle
-            let spans = MarkdownLineParser.parse(line)
+            let spans = codeTokens == nil ? MarkdownLineParser.parse(line) : []
             let headingSpan = spans.first.flatMap { isHeadingSpan($0) ? $0 : nil }
             let cursorInSpan = isCursorLine ? MarkdownLineParser.spanContainingCursor(column: doc.cursorColumn, spans: spans) : nil
 
@@ -2555,8 +2776,7 @@ class EditorApp {
                 inHandle: inHandle,
                 headingSpan: headingSpan,
                 cursorInSpan: cursorInSpan,
-                inCodeBlock: inCodeBlock,
-                isCodeDelimiter: isCodeDelimiter,
+                codeTokens: codeTokens,
                 hasSelection: selection != nil,
                 spans: spans,
                 width: width
@@ -2618,6 +2838,10 @@ class EditorApp {
                     visualLine += 1
                 }
             }
+            let rowEnd = visualLine - state.scrollOffset
+            if rowStart >= 0 && rowEnd <= height && rowEnd > rowStart {
+                latexVisibleRows?[i] = rowStart..<rowEnd
+            }
         }
         
         return output
@@ -2631,8 +2855,7 @@ class EditorApp {
         inHandle: Bool,
         headingSpan: MarkdownSpan?,
         cursorInSpan: MarkdownSpan?,
-        inCodeBlock: Bool,
-        isCodeDelimiter: Bool,
+        codeTokens: [Token]?,
         hasSelection: Bool,
         spans: [MarkdownSpan],
         width: Int
@@ -2659,12 +2882,10 @@ class EditorApp {
             if let prop = parseFrontmatterProp(line) {
                 return (line, .frontmatterProp(key: prop.key, value: prop.value))
             }
-            return (line, .codeBlock)
+            return (line, .codeBlock([]))
         }
         
-        if inCodeBlock || isCodeDelimiter {
-            return (line, .codeBlock)
-        }
+        if let codeTokens { return (line, .codeBlock(codeTokens)) }
         if isHorizontalRule(line) {
             if isCursorLine && !inHandle {
                 return (line, .raw)
@@ -2733,8 +2954,10 @@ class EditorApp {
         switch mode {
         case .selection:
             return renderSegmentWithSelection(segment: segment, lineIndex: lineIndex, segmentStart: segmentStart, selection: selection, doc: doc)
-        case .codeBlock:
-            return renderCodeBlockSegment(segment: segment, cursorColumn: localCursor, width: width)
+        case .codeBlock(let tokens):
+            return renderCodeBlockSegment(
+                segment: segment, cursorColumn: localCursor, width: width,
+                tokens: tokens, segmentStart: segmentStart)
         case .raw:
             return renderLineRaw(line: segment, cursorColumn: localCursor)
         case .heading(let style, let spans):
@@ -3156,7 +3379,9 @@ class EditorApp {
         return before + selStart + selected + selEnd + after
     }
     
-    private func renderCodeBlockSegment(segment: String, cursorColumn: Int, width: Int) -> String {
+    private func renderCodeBlockSegment(
+        segment: String, cursorColumn: Int, width: Int, tokens: [Token], segmentStart: Int
+    ) -> String {
         let bg = Theme.codeBlockBg
         let fg = Theme.codeBlock
         let body: String
@@ -3171,41 +3396,10 @@ class EditorApp {
             // The caret replaces a glyph (same width); past the end it adds one.
             visible = plainWidth + (col >= segment.count ? 1 : 0)
         } else {
-            body = "\(bg)\(fg)\(segment)"
+            body = applyTokens(to: segment, tokens: tokens, offset: segmentStart, base: fg, background: bg)
             visible = plainWidth
         }
         // Fill the rest of the content width so the block reads as a panel.
-        let pad = max(0, width - visible)
-        return "\(body)\(bg)\(String(repeating: " ", count: pad))\(Theme.reset)"
-    }
-    
-    private func isInsideCodeBlock(beforeLine: Int, doc: Document) -> Bool {
-        var inside = false
-        for i in 0..<beforeLine {
-            if MarkdownLineParser.isCodeBlockDelimiter(doc.lines[i]) {
-                inside = !inside
-            }
-        }
-        return inside
-    }
-    
-    private func renderCodeBlockLine(line: String, isCursorLine: Bool, cursorColumn: Int, width: Int) -> String {
-        let bg = Theme.codeBlockBg
-        let fg = Theme.codeBlock
-        let body: String
-        let plainWidth = expandedDisplayWidth(line, tabStop: state.tabWidth)
-        let visible: Int
-        if isCursorLine {
-            let col = min(cursorColumn, line.count)
-            let before = String(line.prefix(col))
-            let charAtCursor = col < line.count ? String(line[line.index(line.startIndex, offsetBy: col)]) : " "
-            let after = col < line.count ? String(line.dropFirst(col + 1)) : ""
-            body = "\(bg)\(fg)\(before)\(Theme.inverse)\(charAtCursor)\(Theme.reset)\(bg)\(fg)\(after)"
-            visible = plainWidth + (col >= line.count ? 1 : 0)
-        } else {
-            body = "\(bg)\(fg)\(line)"
-            visible = plainWidth
-        }
         let pad = max(0, width - visible)
         return "\(body)\(bg)\(String(repeating: " ", count: pad))\(Theme.reset)"
     }
@@ -3252,27 +3446,25 @@ class EditorApp {
     }
 
     /// Build an ANSI-coloured line from syntax tokens, filling gaps with plain.
-    private func applyTokens(to line: String, tokens: [Token]) -> String {
+    private func applyTokens(
+        to line: String, tokens: [Token], offset: Int = 0,
+        base: String = Theme.textPrimary, background: String = ""
+    ) -> String {
+        guard !tokens.isEmpty else { return "\(background)\(base)\(line)\(Theme.reset)" }
         let chars = Array(line)
-        guard !tokens.isEmpty else { return "\(Theme.textPrimary)\(line)\(Theme.reset)" }
-        var out = ""
-        var pos = 0
-        for t in tokens.sorted(by: { $0.start < $1.start }) {
-            let start = max(t.start, pos)
+        var out = background + base
+        var position = 0
+        for token in tokens {
+            let start = max(token.start - offset, position)
+            let end = min(token.start + token.length - offset, chars.count)
             if start >= chars.count { break }
-            if start > pos {
-                out += "\(Theme.textPrimary)\(String(chars[pos..<start]))"
-            }
-            let end = min(t.start + t.length, chars.count)
-            if end > start {
-                out += "\(Theme.syntaxColor(t.kind))\(String(chars[start..<end]))\(Theme.reset)"
-                pos = end
-            }
+            guard end > start else { continue }
+            if start > position { out += String(chars[position..<start]) }
+            out += Theme.syntaxColor(token.kind) + String(chars[start..<end]) + base
+            position = end
         }
-        if pos < chars.count {
-            out += "\(Theme.textPrimary)\(String(chars[pos..<chars.count]))\(Theme.reset)"
-        }
-        return out
+        if position < chars.count { out += String(chars[position...]) }
+        return out + Theme.reset
     }
 
     private func renderRawMode(width: Int, height: Int, gutterWidth: Int) -> [String] {
@@ -3977,28 +4169,30 @@ class EditorApp {
         if changed { render() }
     }
 
-    private func extractBracketedPaste(_ input: String) -> String? {
-        let pasteStart = "\u{1B}[200~"
-        let pasteEnd = "\u{1B}[201~"
-        
-        guard let startRange = input.range(of: pasteStart),
-              let endRange = input.range(of: pasteEnd) else {
-            return nil
-        }
-        
-        return String(input[startRange.upperBound..<endRange.lowerBound])
-    }
-    
-    private func handlePaste(_ content: String) {
-        if let modal = llmModal, modal.isVisible {
-            for char in content {
-                modal.handleCharacter(char)
-            }
+    private func processPaste(_ text: String) {
+        prepareInput(isQuitKey: false, renderSplashDismissal: false)
+        resetMouseClickSequence()
+        cancelPendingLinkFollow()
+        if let panel = commandPanel, panel.isVisible {
+            panel.pasteText(String(text.filter(isPrintable)))
+        } else if state.isReviewing {
+            return
+        } else if let modal = llmModal, modal.isVisible {
+            modal.pasteText(String(text.filter(isPrintable)))
+        } else if state.searchActive {
+            state.appendSearchText(String(text.filter(isPrintable)))
+            render()
+        } else if sidebarFocused && sidebarRendered {
+            return
+        } else if let engine = vim, engine.mode == .commandLine {
+            engine.pasteCommandLineText(String(sanitizedForEditing(text).filter { !$0.isNewline }))
+            render()
         } else {
-            state.pasteText(content)
+            state.pasteText(text)
+            render()
         }
     }
-    
+
     /// Focus tab `index`, recording the outgoing tab in the back history.
     private func focusTab(_ index: Int, recordHistory: Bool = true) {
         guard index >= 0, index < states.count, index != activeTab else { return }
@@ -4483,6 +4677,7 @@ class EditorApp {
 
     private func performExit() {
         states.forEach { $0.persistCursorPosition() }
+        print(latexPreview.frame([]).beforeText, terminator: "")
         showCursor()
         exitAlternateScreen()
         resetInputMode()
@@ -4505,6 +4700,7 @@ extension EditorApp: ConfigPanelHost {
     /// open document, the vault, the AI services, and the Vim engine.
     fileprivate func applyConfig() {
         let config = configStore.current
+        probeLatexGraphics()
         for st in states { st.apply(config) }
         vault.apply(config)
         updateAIServices()

@@ -92,6 +92,10 @@ struct Document {
     }
     
     mutating func replaceRange(_ range: (start: CursorPosition, end: CursorPosition), with text: String) {
+        replaceRange(range, withSanitizedText: sanitizedForEditing(text))
+    }
+
+    mutating func replaceRange(_ range: (start: CursorPosition, end: CursorPosition), withSanitizedText clean: String) {
         // Merge the kept prefix/suffix around the range with `text`, then split
         // on newlines into separate array elements. Works for single- and
         // multi-line ranges alike, and never leaves an embedded "\n" in a line.
@@ -100,15 +104,15 @@ struct Document {
         let startIdx = firstLine.index(firstLine.startIndex, offsetBy: min(range.start.column, firstLine.count))
         let endIdx = lastLine.index(lastLine.startIndex, offsetBy: min(range.end.column, lastLine.count))
 
-        let clean = sanitizedForEditing(text)
-        let newContent = String(firstLine[..<startIdx]) + clean + String(lastLine[endIdx...])
+        let prefix = firstLine[..<startIdx]
+        let newContent = prefix + clean + lastLine[endIdx...]
         let newLines = newContent.components(separatedBy: "\n")
         lines.replaceSubrange(range.start.line...range.end.line, with: newLines)
 
         let textLines = clean.components(separatedBy: "\n")
         if textLines.count == 1 {
             cursorLine = range.start.line
-            cursorColumn = range.start.column + clean.count
+            cursorColumn = (prefix + clean).count
         } else {
             cursorLine = range.start.line + textLines.count - 1
             cursorColumn = textLines.last?.count ?? 0

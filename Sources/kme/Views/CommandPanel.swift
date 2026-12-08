@@ -359,6 +359,23 @@ final class CommandPanel {
         }
     }
 
+    func pasteText(_ text: String) {
+        guard !text.isEmpty else { return }
+        switch state {
+        case .input(var field):
+            field.value += text
+            field.error = nil
+            state = .input(field)
+        case .browsing:
+            if keyNavigation { searchFocused = true }
+            query += text
+            resetSelection()
+        default:
+            return
+        }
+        onStateChanged?()
+    }
+
     /// Leave the input field back to its menu, clearing the stale search query
     /// so subsequent filtering starts fresh.
     private func returnToMenu() {

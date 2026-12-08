@@ -4,9 +4,28 @@ import Foundation
 /// the renderer and theme stay untouched.
 enum SyntaxRegistry {
     static func forFile(_ path: String) -> SyntaxHighlighter? {
-        switch (path as NSString).pathExtension.lowercased() {
+        highlighter(for: (path as NSString).pathExtension.lowercased())
+    }
+
+    static func forFence(_ language: String) -> SyntaxHighlighter? {
+        switch language.lowercased() {
+        case "javascript": return highlighter(for: "js")
+        case "typescript": return highlighter(for: "ts")
+        case "c++": return highlighter(for: "cpp")
+        case "c#": return highlighter(for: "cs")
+        case "kotlin": return highlighter(for: "kt")
+        case "rust": return highlighter(for: "rs")
+        case "objective-c", "objc": return highlighter(for: "m")
+        default: return highlighter(for: language.lowercased())
+        }
+    }
+
+    private static func highlighter(for language: String) -> SyntaxHighlighter? {
+        switch language {
         case "json":
             return JSONHighlighter()
+        case "py", "py3", "pyw", "python", "python3":
+            return PythonHighlighter()
         case "swift", "js", "mjs", "cjs", "ts", "tsx", "jsx",
              "c", "h", "cc", "cpp", "cxx", "hpp", "hh",
              "java", "kt", "kts", "go", "rs", "cs", "scala",
@@ -36,4 +55,26 @@ enum SyntaxRegistry {
         "short", "unsigned", "signed", "auto", "string", "byte",
         "and", "or", "not", "pass", "elif", "global", "nonlocal",
     ]
+}
+
+/// Returns nil for Markdown prose and an empty array for plain code/fences.
+struct FencedSyntax {
+    private var fence = MarkdownFence()
+    private var highlighter: SyntaxHighlighter?
+    private var state = HLState()
+
+    mutating func tokens(for line: String, at index: Int) -> [Token]? {
+        switch fence.consume(line, at: index) {
+        case .prose, .frontmatter: return nil
+        case .opening(let language):
+            state = HLState()
+            highlighter = SyntaxRegistry.forFence(language)
+            return []
+        case .code:
+            return highlighter?.tokens(for: line, state: &state) ?? []
+        case .closing:
+            highlighter = nil
+            return []
+        }
+    }
 }

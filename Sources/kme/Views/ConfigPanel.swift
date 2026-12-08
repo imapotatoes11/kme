@@ -130,6 +130,8 @@ final class ConfigPanel {
                    detail: "Render Markdown inline or show the source as-is") { $0.renderMarkdown = $1 },
             toggle("Full Tables", c.fullTable, detail: "Draw full borders around table rows") { $0.fullTable.toggle() },
             toggle("Align Tables", c.alignTables, detail: "Pad every table to the widest table's width") { $0.alignTables.toggle() },
+            toggle("LaTeX Preview", c.latexPreview,
+                   detail: "Experimental display equations with Kitty graphics. Sets up a local renderer on first use.") { $0.latexPreview.toggle() },
         ]
     }
 

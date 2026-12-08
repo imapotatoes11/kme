@@ -407,8 +407,9 @@ class EditorState {
         guard !document.lines.isEmpty, delta != 0 else { return }
         lastViewportWidth = viewportWidth
         let wrapped = wordWrap && pendingEdit == nil && syntaxHighlighter == nil
+        let visualRows = wrapped || !inlineLatexPadding.isEmpty
 
-        let total = wrapped ? countVisualLines(viewportWidth: viewportWidth) : document.lines.count
+        let total = visualRows ? countVisualLines(viewportWidth: viewportWidth) : document.lines.count
         let endSlack = scrollPastEnd ? viewportHeight / 2 : 0
         let maxScroll = max(0, total - viewportHeight + endSlack)
         let newOffset = max(0, min(maxScroll, scrollOffset + delta))
@@ -416,7 +417,7 @@ class EditorState {
         scrollOffset = newOffset
         guard applied != 0 else { return }
 
-        func cursorVisual() -> Int { wrapped ? visualLineForCursor(viewportWidth: viewportWidth) : document.cursorLine }
+        func cursorVisual() -> Int { visualRows ? visualLineForCursor(viewportWidth: viewportWidth) : document.cursorLine }
 
         if applied > 0 {
             // Scrolled down: drag the cursor down if it rose above the top margin.
@@ -870,10 +871,10 @@ class EditorState {
         let clean = sanitizedForEditing(text)
         guard !clean.isEmpty else { return }
         saveSnapshot()
-        if document.hasSelection {
-            document.deleteSelection()
-        }
-        insertSanitized(clean)
+        let cursor = document.cursorPosition
+        let range = document.selectionRange ?? (start: cursor, end: cursor)
+        document.replaceRange(range, withSanitizedText: clean)
+        document.ensureTrailingEmptyLine()
         isDirty = true
     }
     
@@ -1064,7 +1065,8 @@ class EditorState {
     /// next frame, as it does in Vim.
     func scrollCursor(to anchor: ScrollAnchor, viewportHeight: Int) {
         let wrapped = wordWrap && pendingEdit == nil && syntaxHighlighter == nil
-        let row = wrapped ? visualLineForCursor(viewportWidth: lastViewportWidth) : document.cursorLine
+        let row = wrapped || !inlineLatexPadding.isEmpty
+            ? visualLineForCursor(viewportWidth: lastViewportWidth) : document.cursorLine
         let height = max(1, viewportHeight)
         switch anchor {
         case .top: scrollOffset = max(0, row)
@@ -1112,10 +1114,25 @@ class EditorState {
 
     func setSingleRowLines(_ lines: Set<Int>) { singleRowLines = lines }
 
+    /// Wrapped segment indices that have an extra row on each side.
+    var inlineLatexPadding: [Int: Set<Int>] = [:]
+
+    func unwrappedViewportStart(at row: Int) -> (line: Int, firstRow: Int) {
+        guard !inlineLatexPadding.isEmpty else { return (row, row) }
+        var first = 0
+        for line in document.lines.indices {
+            let next = first + (inlineLatexPadding[line]?.contains(0) == true ? 3 : 1)
+            if row < next { return (line, first) }
+            first = next
+        }
+        return (document.lines.count, first)
+    }
+
     /// How many rows line `index` actually occupies on screen.
     private func visualRowCount(lineIndex: Int, width: Int) -> Int {
         if singleRowLines.contains(lineIndex) { return 1 }
-        return wrapLineForNavigation(document.lines[lineIndex], width: width).count
+        let segments = wordWrap ? wrapLineForNavigation(document.lines[lineIndex], width: width).count : 1
+        return segments + 2 * (inlineLatexPadding[lineIndex]?.count ?? 0)
     }
 
     // MARK: - Mouse selection
@@ -1194,7 +1211,7 @@ class EditorState {
         let wrapped = wordWrap && pendingEdit == nil && syntaxHighlighter == nil
 
         if !wrapped {
-            let line = min(max(0, scrollOffset + visualRow), lineCount - 1)
+            let line = min(unwrappedViewportStart(at: max(0, scrollOffset + visualRow)).line, lineCount - 1)
             return CursorPosition(line: line, column: rawColumn(in: line, visualCol: col + scrollX))
         }
 
@@ -1210,14 +1227,17 @@ class EditorState {
                 continue
             }
             let segs = wrapLineForNavigation(document.lines[li], width: max(1, viewportWidth))
-            if target < visual + segs.count {
-                let seg = segs[target - visual]
-                let isLast = (target - visual) == segs.count - 1
-                let maxCol = isLast ? document.lines[li].count : seg.startOffset + seg.segment.count
-                let column = min(seg.startOffset + max(0, col), maxCol)
-                return CursorPosition(line: li, column: column)
+            let padded = inlineLatexPadding[li]
+            for (segmentIndex, seg) in segs.enumerated() {
+                let rows = padded?.contains(segmentIndex) == true ? 3 : 1
+                if target < visual + rows {
+                    let isLast = segmentIndex == segs.count - 1
+                    let maxCol = isLast ? document.lines[li].count : seg.startOffset + seg.segment.count
+                    let column = min(seg.startOffset + max(0, col), maxCol)
+                    return CursorPosition(line: li, column: column)
+                }
+                visual += rows
             }
-            visual += segs.count
         }
         let last = lineCount - 1
         return CursorPosition(line: last, column: document.lines[last].count)
@@ -1298,7 +1318,8 @@ class EditorState {
             return
         }
         
-        let cursorLine = document.cursorLine
+        let padded = !inlineLatexPadding.isEmpty
+        let cursorLine = padded ? visualLineForCursor(viewportWidth: viewportWidth) : document.cursorLine
         let cursorColumn = document.cursorColumn
         
         if cursorLine < scrollOffset + scrollMargin {
@@ -1313,7 +1334,8 @@ class EditorState {
         // scrollPastEnd allows a little blank room below the last line, reached
         // by scrolling — no sudden snap to the middle when the cursor hits the end.
         let endSlack = scrollPastEnd ? viewportHeight / 2 : 0
-        let maxScroll = max(0, document.lines.count - viewportHeight + endSlack)
+        let total = padded ? countVisualLines(viewportWidth: viewportWidth) : document.lines.count
+        let maxScroll = max(0, total - viewportHeight + endSlack)
         scrollOffset = min(scrollOffset, maxScroll)
 
         if cursorColumn < scrollX + scrollMarginX {
@@ -1353,6 +1375,8 @@ class EditorState {
         }
         // A collapsed row is drawn whole: the cursor sits on its single row.
         if singleRowLines.contains(document.cursorLine) { return visualLine }
+        let padded = inlineLatexPadding[document.cursorLine] ?? []
+        if !wordWrap { return visualLine + (padded.contains(0) ? 1 : 0) }
         let currentLine = document.lines[document.cursorLine]
         let segments = wrapLineForNavigation(currentLine, width: viewportWidth)
         var segmentIndex = 0
@@ -1366,7 +1390,8 @@ class EditorState {
                 segmentIndex = idx
             }
         }
-        visualLine += segmentIndex
+        visualLine += segmentIndex + 2 * padded.filter { $0 < segmentIndex }.count
+        if padded.contains(segmentIndex) { visualLine += 1 }
         return visualLine
     }
     
@@ -1395,7 +1420,8 @@ class EditorState {
         let pageSize = viewportHeight - scrollMargin
         document.cursorLine = min(document.lines.count - 1, document.cursorLine + pageSize)
         document.cursorColumn = min(document.cursorColumn, document.currentLineText.count)
-        scrollOffset = min(max(0, document.lines.count - viewportHeight), scrollOffset + pageSize)
+        let total = inlineLatexPadding.isEmpty ? document.lines.count : countVisualLines(viewportWidth: lastViewportWidth)
+        scrollOffset = min(max(0, total - viewportHeight), scrollOffset + pageSize)
     }
 
     /// Select the whole document: anchor at the very start, cursor at the very end.
@@ -1419,7 +1445,12 @@ class EditorState {
     }
 
     func appendSearchChar(_ char: Character) {
-        searchQuery.append(char)
+        appendSearchText(String(char))
+    }
+
+    func appendSearchText(_ text: String) {
+        guard !text.isEmpty else { return }
+        searchQuery += text
         refreshSearch(jumpFromOrigin: true)
     }
 

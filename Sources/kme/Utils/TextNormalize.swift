@@ -14,7 +14,7 @@ import Foundation
 /// CRLF and lone CR → LF. Classic Mac and Windows line endings become the LF
 /// the line model expects.
 func normalizedLineEndings(_ text: String) -> String {
-    guard text.contains("\r") else { return text }
+    guard text.utf8.contains(13) else { return text }
     return text
         .replacingOccurrences(of: "\r\n", with: "\n")
         .replacingOccurrences(of: "\r", with: "\n")

@@ -50,6 +50,7 @@ state. Use whichever you like:
 | `appearance` | `"auto"` | `"auto"`, `"light"`, or `"dark"` |
 | `statusBarBig` | `true` | Boxed (`true`) or slim (`false`) status bar |
 | `renderMarkdown` | `true` | Rendered (`true`) or raw (`false`) view |
+| `latexPreview` | `false` | Experimental display math. Requires a local renderer and Kitty graphics |
 | `fullTable` | `true` | Full table borders |
 | `alignTables` | `true` | Pad tables to the widest one |
 | `vaultPath` | — | Vault folder (absent: follow the open file) |
@@ -98,6 +99,41 @@ AI actions, `Ctrl+Space` and the provider label are hidden, and **Test
 Connection** refuses to run. The editor needs no network and no AI
 configuration. Provider, model and credentials stay in the file, so turning AI
 back on restores them. All AI configuration lives in **Settings → AI**.
+
+## Experimental LaTeX preview
+
+Enable **Settings → Markdown → LaTeX Preview** or set `"latexPreview": true`.
+On macOS or Linux, kme installs MathJax and its PNG renderer in the background
+the first time the setting is enabled. It reuses a compatible Node.js and npm
+when available, or downloads a private Node.js runtime on ARM64 and x86-64.
+The first setup needs internet access. kme keeps the helper in a `latex`
+directory alongside its config file and reuses it on later launches. If setup
+fails, turn the setting off and on to retry.
+
+In rendered Markdown, put display equations on their own lines, preferably
+with opening and closing `$$` on separate lines to give tall formulas room.
+Move the caret outside the block to see the preview.
+
+```markdown
+$$
+\frac{1}{2} + \sqrt{x}
+$$
+```
+
+kme also renders inline `$...$` math and compact `$$...$$` display math in
+prose. The preview uses the columns occupied by the source, including the
+delimiters. Taller snippets get one blank row above and below their text row.
+A snippet split across wrapped rows stays as source. HTML export uses the
+Markdown source.
+
+kme sends the equation to the local renderer and displays a PNG through Kitty
+graphics. If the terminal or renderer is unavailable, the equation is invalid,
+or the image does not fit in the viewport, the Markdown source stays visible.
+
+`KME_LATEX_RENDERER` overrides automatic setup with a local executable. It receives
+`light` or `dark` as its first argument and `inline` as the second argument
+for inline math. It reads TeX from stdin and writes PNG data
+to stdout. A nonzero exit status leaves the source visible.
 
 ## Migrating from earlier versions
 

@@ -13,6 +13,16 @@ import WinSDK
 /// here verbatim; Windows uses the console API + a reader thread + size polling.
 /// Call sites stay platform-agnostic — see PORTING_TO_WINDOWS.md.
 enum PlatformTerminal {
+    static func cellPixelSize() -> (width: Double, height: Double) {
+#if os(macOS) || os(Linux)
+        var size = winsize()
+        if ioctl(STDOUT_FILENO, UInt(TIOCGWINSZ), &size) == 0,
+           size.ws_col > 0, size.ws_row > 0, size.ws_xpixel > 0, size.ws_ypixel > 0 {
+            return (Double(size.ws_xpixel) / Double(size.ws_col), Double(size.ws_ypixel) / Double(size.ws_row))
+        }
+#endif
+        return (8, 16)
+    }
 
     /// Parse the column out of a Cursor-Position-Report reply, `ESC [ row ; col R`.
     /// Tolerant of leading noise (mouse/paste bytes): it anchors on the final `R`

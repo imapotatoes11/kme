@@ -90,8 +90,11 @@ This is a **test** with *markdown*.
 - **Incremental find.** `Ctrl+F` searches as you type; `Ctrl+G` steps through
   matches and wraps.
 - **HTML export.** Render the document to a styled `.html` and open it (`Ctrl+E`).
-- **Syntax highlighting.** Code files (JSON, Swift, JS/TS, C-family, …) open
-  token-coloured instead of as Markdown.
+- **Syntax highlighting.** Code files (Python, JSON, Swift, JS/TS, C-family, …) open
+  token-coloured. Markdown fences tagged with a supported language get the same
+  colours.
+- **Experimental LaTeX preview.** Render display equations in terminals with
+  Kitty graphics. [Setup](CONFIGURATION.md#experimental-latex-preview)
 - **Quiet by design.** Command palette (`Ctrl+P`), word wrap, line numbers,
   undo/redo, and per-file cursor memory, all out of the way until you want them.
 

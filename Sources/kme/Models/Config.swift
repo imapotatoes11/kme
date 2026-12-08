@@ -44,6 +44,7 @@ struct Config: Equatable {
     var vimMode: Bool = false
     var wordWrap: Bool = true
     var renderMarkdown: Bool = true
+    var latexPreview: Bool = false
     var showLineNumbers: Bool = false
     var statusBarBig: Bool = true
     var scrollPastEnd: Bool = true
@@ -135,7 +136,7 @@ enum ConfigError: Error, LocalizedError, Equatable {
 enum ConfigCodec {
     /// Top-level keys this version writes.
     static let knownKeys: Set<String> = [
-        "vimMode", "wordWrap", "renderMarkdown", "showLineNumbers", "statusBarBig",
+        "vimMode", "wordWrap", "renderMarkdown", "latexPreview", "showLineNumbers", "statusBarBig",
         "scrollPastEnd", "fullTable", "alignTables", "contextHelp", "blockMode",
         "sidebar", "leftMargin", "scrollOff", "tabWidth", "theme", "appearance",
         "vaultPath", "recentVaults", "vaultSemanticSearch", "vaultEmbedBackend",
@@ -188,6 +189,7 @@ enum ConfigCodec {
         c.vimMode = reader.bool("vimMode", c.vimMode)
         c.wordWrap = reader.bool("wordWrap", c.wordWrap)
         c.renderMarkdown = reader.bool("renderMarkdown", c.renderMarkdown)
+        c.latexPreview = reader.bool("latexPreview", c.latexPreview)
         c.showLineNumbers = reader.bool("showLineNumbers", c.showLineNumbers)
         c.statusBarBig = reader.bool("statusBarBig", c.statusBarBig)
         c.scrollPastEnd = reader.bool("scrollPastEnd", c.scrollPastEnd)
@@ -399,6 +401,7 @@ enum ConfigCodec {
             "vimMode": c.vimMode,
             "wordWrap": c.wordWrap,
             "renderMarkdown": c.renderMarkdown,
+            "latexPreview": c.latexPreview,
             "showLineNumbers": c.showLineNumbers,
             "statusBarBig": c.statusBarBig,
             "scrollPastEnd": c.scrollPastEnd,

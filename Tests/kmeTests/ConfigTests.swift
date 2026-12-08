@@ -4,6 +4,12 @@ import XCTest
 /// Config decoding/validation/migration and ConfigStore persistence. Every
 /// test runs against a throwaway config.json, never the user's real one.
 final class ConfigTests: XCTestCase {
+    func testExperimentalLatexIsOptInAndRoundTrips() throws {
+        XCTAssertEqual(try ConfigCodec.encodeObject(Config())["latexPreview"] as? Bool, false)
+        let decoded = ConfigCodec.decode(object: ["latexPreview": true, "ai": ["enabled": false]])
+        XCTAssertTrue(decoded.issues.isEmpty)
+        XCTAssertEqual(try ConfigCodec.encodeObject(decoded.config)["latexPreview"] as? Bool, true)
+    }
     private var dir: String!
     private var path: String!
     private var savedShared: ConfigStore!

@@ -83,6 +83,13 @@ class LLMModal {
         }
     }
 
+    func pasteText(_ text: String) {
+        guard case .inputting = state, !text.isEmpty else { return }
+        inputBuffer += text
+        historyIndex = nil
+        onStateChanged?()
+    }
+
     /// ↑ — recall an older prompt (shell-style).
     func historyPrevious() {
         guard case .inputting = state, !history.isEmpty else { return }

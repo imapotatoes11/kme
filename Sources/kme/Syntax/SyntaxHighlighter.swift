@@ -23,6 +23,7 @@ struct Token {
 /// State carried between lines (e.g. an open block comment).
 struct HLState {
     var inBlockComment = false
+    var pythonTripleQuote: Character?
 }
 
 /// A line-based syntax highlighter. Tokenises one line at a time, threading

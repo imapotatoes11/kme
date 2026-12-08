@@ -5,6 +5,19 @@ import XCTest
 /// sometimes split across reads. A lone ESC must wait briefly before acting,
 /// and unbound Alt combos must never leak into the document as text.
 final class InputSequenceTests: XCTestCase {
+    private var previousStore: ConfigStore?
+
+    override func setUp() {
+        super.setUp()
+        previousStore = ConfigStore.shared
+        ConfigStore.shared = ConfigStore(path: makeFile("{}"))
+    }
+
+    override func tearDown() {
+        if let previousStore { ConfigStore.shared = previousStore }
+        previousStore = nil
+        super.tearDown()
+    }
 
     private func makeFile(_ content: String) -> String {
         let path = NSTemporaryDirectory() + "kme-input-\(UUID().uuidString).md"
@@ -92,6 +105,36 @@ final class InputSequenceTests: XCTestCase {
     }
 
     // MARK: - Plain Escape still works
+
+    func testFragmentedPasteIsLiteralAndUndoesAsOneEdit() {
+        let (app, states) = makeApp(["seed\n", "other document\n"])
+        let state = states[0]
+        app.handleInputForTest("\u{1B}[20")
+        app.handleInputForTest("0~- first\r\n\t")
+        XCTAssertEqual(state.document.lines, ["seed", ""])
+        app.handleInputForTest("🎭\u{1B}[201")
+        app.handleInputForTest("~")
+        XCTAssertEqual(state.document.lines, ["- first", "\t🎭seed", ""])
+        XCTAssertEqual(state.undoDepthForTest, 1)
+        state.undo()
+        XCTAssertEqual(state.document.lines, ["seed", ""])
+        XCTAssertEqual(app.tabCountForTest, 2)
+    }
+
+    func testKeysBesideCompletePasteAreHandledInOrder() {
+        let (app, states) = makeApp(["seed\n"])
+        app.handleInputForTest("a\u{1B}[200~b\u{1B}[201~c")
+        XCTAssertEqual(states[0].document.lines, ["abcseed", ""])
+    }
+
+    func testPasteRetainsUTF8SplitAcrossReadsAndTrailingEmptyLine() {
+        let (app, states) = makeApp([""])
+        let emoji = Array("🎭".utf8)
+        app.handleInputForTest(Data("\u{1B}[200~".utf8) + Data(emoji.prefix(2)))
+        app.handleInputForTest(Data(emoji.dropFirst(2)) + Data("\u{1B}[201~".utf8))
+        XCTAssertEqual(states[0].document.lines, ["🎭", ""])
+        XCTAssertEqual(states[0].document.cursorColumn, 1)
+    }
 
     /// After the brief hold expires, a lone ESC goes back to the previous tab.
     func testLoneEscapeGoesToPreviousTabAfterTimeout() {
