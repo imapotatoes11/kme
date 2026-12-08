@@ -2,9 +2,9 @@ import XCTest
 @testable import kme
 
 final class AppInfoTests: XCTestCase {
-    func testTaskTabFixReleaseIdentity() {
-        XCTAssertEqual(AppInfo.version, "1.9.1")
-        XCTAssertTrue(AppInfo.helpText.hasPrefix("kme 1.9.1 —"))
+    func testV2ReleaseIdentity() {
+        XCTAssertEqual(AppInfo.version, "2.0")
+        XCTAssertTrue(AppInfo.helpText.hasPrefix("kme 2.0 —"))
     }
 
     func testHelpDocumentsBareVault() {

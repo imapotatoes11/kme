@@ -3,7 +3,7 @@ import Foundation
 /// App identity + CLI help text, shared by `main` and the welcome splash.
 enum AppInfo {
     static let name = "kme"
-    static let version = "1.9.1"
+    static let version = "2.0"
     static let tagline = "a minimalist Markdown editor for the terminal"
 
     static var helpText: String {
